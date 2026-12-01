@@ -47,6 +47,7 @@ MQTT_PORT     = 1883
 MQTT_TOPIC    = "cads/telemetry"
 SEND_INTERVAL = 3   # seconds between packets
 TTL_SECONDS   = 120 # cryptographic time-to-live
+DEVICE_NAME = "SIM-ECG-01"
 
 # ── Approved endpoints (BCE whitelist) ────────────────────────────────────────
 # In real firmware this is compiled in at build time.
@@ -127,20 +128,22 @@ def generate_sensor_data(anomaly=False):
         }
 
 # ── BCE check ────────────────────────────────────────────────────────────────
-def bce_check(host, port):
+def bce_check(host, port, device_id=None, device_name=DEVICE_NAME):
     """
     Behavioral Contract Engine — compile-time whitelist check.
     In real firmware the code to connect elsewhere doesn't exist.
     Here we simulate that with a hard check.
     """
+    device_id = device_id or device_name
     if (host, port) in BCE_APPROVED:
-        log_bce_event("SIM-ECG-01", host, port, blocked=False, reason="ALLOWLIST_MATCH")
-        log_network_event("SIM-ECG-01", "MQTT_BROKER_CONNECTION", f"{host}:{port}", "SUCCESS", MQTT_TOPIC, "BCE allowlist match")
+        event_type = "MQTT_BROKER_CONNECTION" if (host, port) == (MQTT_BROKER, MQTT_PORT) else "ALLOWLISTED_DESTINATION_CONNECTION"
+        log_bce_event(device_name, host, port, blocked=False, reason="ALLOWLIST_MATCH")
+        log_network_event(device_id, event_type, f"{host}:{port}", "SUCCESS", MQTT_TOPIC, "BCE allowlist match")
         return True
     # BCE VIOLATION — log it, return False, never connect
     print(f"[BCE VIOLATION] Attempted connection to {host}:{port} — BLOCKED. No packet sent.")
-    log_bce_event("SIM-ECG-01", host, port, blocked=True, reason="BCE_VIOLATION")
-    log_network_event("SIM-ECG-01", "MQTT_BROKER_CONNECTION", f"{host}:{port}", "BLOCKED", MQTT_TOPIC, "BCE violation")
+    log_bce_event(device_name, host, port, blocked=True, reason="BCE_VIOLATION")
+    log_network_event(device_id, "UNAUTHORIZED_DESTINATION_ATTEMPT", f"{host}:{port}", "BLOCKED", MQTT_TOPIC, "Destination not on allowlist")
     return False
 
 # ── Build CADS packet ────────────────────────────────────────────────────────
@@ -261,7 +264,7 @@ def build_cads_packet(device_private, cloud_public, device_id,
     return packet
 
 # ── Simulate BCE C2 attempt ──────────────────────────────────────────────────
-def simulate_c2_attempt():
+def simulate_c2_attempt(device_id=None, device_name=DEVICE_NAME):
     """
     Demonstrates BCE blocking a C2 beacon attempt.
     The device 'tries' to connect to a C2 server.
@@ -270,7 +273,7 @@ def simulate_c2_attempt():
     c2_host = "evil-c2-server.attacker.com"
     c2_port = 4444
     print(f"\n[SIMULATOR] Simulating C2 beacon attempt to {c2_host}:{c2_port}")
-    allowed = bce_check(c2_host, c2_port)
+    allowed = bce_check(c2_host, c2_port, device_id, device_name)
     if not allowed:
         print(f"[BCE] Connection to {c2_host}:{c2_port} STRUCTURALLY BLOCKED")
         print(f"[BCE] No packet transmitted. No network trace generated.\n")
@@ -317,9 +320,9 @@ def run(mode="normal", count=0, seed=None, send_interval=SEND_INTERVAL):
     if seed is not None:
         random.seed(seed)
 
-    print(f"\n=== CADS Device Simulator ===")
+    print(f"\n=== CADS Device Scenario Runner ===")
     print(f"Mode: {mode.upper()}")
-    print(f"Device: SIM-ECG-01")
+    print(f"Device: {DEVICE_NAME}")
     print(f"Broker: {MQTT_BROKER}:{MQTT_PORT}")
     print(f"TTL: {TTL_SECONDS}s per packet")
     if count > 0:
@@ -328,19 +331,20 @@ def run(mode="normal", count=0, seed=None, send_interval=SEND_INTERVAL):
         print(f"Random Seed: {seed}")
     print("")
 
+    # Load device identity before recording network telemetry.
+    device_private, cloud_public, device_id = load_keys()
+
     # BCE check for MQTT broker connection
-    if not bce_check(MQTT_BROKER, MQTT_PORT):
+    if not bce_check(MQTT_BROKER, MQTT_PORT, device_id, DEVICE_NAME):
         print("[FATAL] MQTT broker not in BCE whitelist. Cannot connect.")
         sys.exit(1)
 
-    # Load keys
-    device_private, cloud_public, device_id = load_keys()
     print(f"[DBI] Device ID: {device_id}")
     print(f"[DBI] Private key loaded from TrustZone-M partition (simulated)\n")
 
     # Handle C2 mode separately
     if mode == "c2":
-        simulate_c2_attempt()
+        simulate_c2_attempt(device_id, DEVICE_NAME)
         print("C2 simulation complete. Exiting.")
         return
 

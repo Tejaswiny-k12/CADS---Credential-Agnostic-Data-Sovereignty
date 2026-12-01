@@ -102,9 +102,15 @@ class Gate2Authenticator:
                     result TEXT NOT NULL,
                     timestamp TEXT NOT NULL,
                     session_key_id TEXT,
-                    reason TEXT
+                    reason TEXT,
+                    expires_at REAL,
+                    session_state TEXT
                 )
             """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(gate2_auth_logs)")}
+            for column, column_type in (("expires_at", "REAL"), ("session_state", "TEXT")):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE gate2_auth_logs ADD COLUMN {column} {column_type}")
 
     def set_baseline(self, device_id, baseline):
         self._baselines[device_id] = baseline or {}
@@ -134,6 +140,7 @@ class Gate2Authenticator:
         reason = None
         result = "FAIL"
         gateway_ephemeral_public_key = None
+        expires_at = None
 
         if challenge is None:
             reason = "NONCE_INVALID_OR_REPLAYED"
@@ -181,18 +188,19 @@ class Gate2Authenticator:
                     history = self._history.setdefault(device_id, [])
                     history.append(behavior or {})
                     result = "PASS"
+                    expires_at = time.time() + self.session_ttl_seconds
                     self._sessions[device_id] = {
                         "session_key": session_key,
                         "session_key_id": session_key_id,
                         "trust": "FULL" if len(history) >= self.min_full_samples else "PROVISIONAL",
-                        "expires_at": time.time() + self.session_ttl_seconds,
+                        "expires_at": expires_at,
                     }
             except (KeyError, TypeError, ValueError, UnicodeError) as exc:
                 reason = str(exc) or "AUTHENTICATION_FAILED"
             except Exception:
                 reason = "BAD_SIGNATURE"
 
-        self._log(device_id, result, session_key_id, reason)
+        self._log(device_id, result, session_key_id, reason, expires_at)
         return {
             "device_id": device_id,
             "gate_name": "gate2_auth",
@@ -212,13 +220,13 @@ class Gate2Authenticator:
             return None
         return session["session_key"]
 
-    def _log(self, device_id, result, session_key_id, reason):
+    def _log(self, device_id, result, session_key_id, reason, expires_at=None):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """INSERT INTO gate2_auth_logs
-                (device_id, gate_name, result, timestamp, session_key_id, reason)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (device_id, "gate2_auth", result, now_ist_str(), session_key_id, reason),
+                (device_id, gate_name, result, timestamp, session_key_id, reason, expires_at, session_state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (device_id, "gate2_auth", result, now_ist_str(), session_key_id, reason, expires_at, "ACTIVE" if result == "PASS" else None),
             )
 
 

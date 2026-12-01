@@ -72,7 +72,8 @@ def init_db():
             severity    TEXT    NOT NULL,   -- LOW, MEDIUM, HIGH, CRITICAL
             cause       TEXT    NOT NULL,   -- EXPIRED_TTL, DBI_INVALID etc.
             detail      TEXT,
-            acknowledged INTEGER NOT NULL DEFAULT 0
+            acknowledged INTEGER NOT NULL DEFAULT 0,
+            status      TEXT
         )
     """)
 
@@ -112,7 +113,9 @@ def init_db():
             result TEXT NOT NULL,
             timestamp TEXT NOT NULL,
             session_key_id TEXT,
-            reason TEXT
+            reason TEXT,
+            expires_at REAL,
+            session_state TEXT
         )
     """)
 
@@ -198,6 +201,9 @@ def ensure_schema():
         if not _column_exists(conn, "packets", column_name):
             c.execute(f"ALTER TABLE packets ADD COLUMN {column_name} {column_type}")
 
+    if not _column_exists(conn, "alerts", "status"):
+        c.execute("ALTER TABLE alerts ADD COLUMN status TEXT")
+
     c.execute("""
         CREATE TABLE IF NOT EXISTS bce_events (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,9 +224,19 @@ def ensure_schema():
             result TEXT NOT NULL,
             timestamp TEXT NOT NULL,
             session_key_id TEXT,
-            reason TEXT
+            reason TEXT,
+            expires_at REAL,
+            session_state TEXT
         )
     """)
+
+    gate2_additions = {
+        "expires_at": "REAL",
+        "session_state": "TEXT",
+    }
+    for column_name, column_type in gate2_additions.items():
+        if not _column_exists(conn, "gate2_auth_logs", column_name):
+            c.execute(f"ALTER TABLE gate2_auth_logs ADD COLUMN {column_name} {column_type}")
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS gate_events (
