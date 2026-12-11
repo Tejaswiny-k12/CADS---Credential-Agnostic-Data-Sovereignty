@@ -111,6 +111,34 @@ class Gate2Authenticator:
             for column, column_type in (("expires_at", "REAL"), ("session_state", "TEXT")):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE gate2_auth_logs ADD COLUMN {column} {column_type}")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    cause TEXT NOT NULL,
+                    detail TEXT,
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    status TEXT,
+                    source TEXT,
+                    source_event_id INTEGER
+                )
+            """)
+            alert_columns = {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}
+            for column, column_type in (
+                ("status", "TEXT"),
+                ("source", "TEXT"),
+                ("source_event_id", "INTEGER"),
+            ):
+                if column not in alert_columns:
+                    conn.execute(f"ALTER TABLE alerts ADD COLUMN {column} {column_type}")
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_source_event
+                ON alerts(source, source_event_id)
+                WHERE source_event_id IS NOT NULL
+            """)
 
     def set_baseline(self, device_id, baseline):
         self._baselines[device_id] = baseline or {}
@@ -222,12 +250,45 @@ class Gate2Authenticator:
 
     def _log(self, device_id, result, session_key_id, reason, expires_at=None):
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
+            timestamp = now_ist_str()
+            cursor = conn.execute(
                 """INSERT INTO gate2_auth_logs
                 (device_id, gate_name, result, timestamp, session_key_id, reason, expires_at, session_state)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (device_id, "gate2_auth", result, now_ist_str(), session_key_id, reason, expires_at, "ACTIVE" if result == "PASS" else None),
+                (device_id, "gate2_auth", result, timestamp, session_key_id, reason, expires_at, "ACTIVE" if result == "PASS" else None),
             )
+            if result != "PASS":
+                auth_log_id = cursor.lastrowid
+                reason_code = reason or "AUTHENTICATION_FAILED"
+                severity = "CRITICAL" if reason_code in {
+                    "BAD_SIGNATURE",
+                    "NONCE_INVALID_OR_REPLAYED",
+                    "DEVICE_MISMATCH",
+                } else "HIGH"
+                devices_table_exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'devices'"
+                ).fetchone()
+                device_row = conn.execute(
+                    "SELECT device_name FROM devices WHERE device_id = ?",
+                    (device_id,),
+                ).fetchone() if devices_table_exists else None
+                device_name = device_row[0] if device_row else device_id
+                conn.execute(
+                    """
+                    INSERT INTO alerts
+                        (timestamp, device_id, device_name, severity, cause, detail, acknowledged, source, source_event_id)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, 'GATE2', ?)
+                    """,
+                    (
+                        timestamp,
+                        device_id,
+                        device_name,
+                        severity,
+                        f"GATE2_{reason_code}",
+                        f"Gate 2 authentication failed: {reason_code}.",
+                        auth_log_id,
+                    ),
+                )
 
 
 def build_response(private_key, challenge, behavior=None, trust_state="PROVISIONAL"):

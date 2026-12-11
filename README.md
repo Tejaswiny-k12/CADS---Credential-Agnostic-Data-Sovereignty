@@ -34,6 +34,7 @@ Quick Start
 
 5. Start dashboard:
    streamlit run dashboard/SOC.py
+   The dashboard evidence badge defaults to `SIMULATED`. In PowerShell, set `$env:CADS_DATA_MODE = "LIVE"` before launching only when the database contains verified live-device evidence.
 
 6. In another terminal, run deterministic scenarios:
    python simulator/simulator.py --mode normal --count 25 --seed 11 --interval 0.6

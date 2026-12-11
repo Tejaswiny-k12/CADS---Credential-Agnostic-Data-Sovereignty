@@ -15,7 +15,6 @@ import json
 import time
 import random
 import hashlib
-import struct
 import os
 import sys
 import argparse
@@ -25,12 +24,9 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import paho.mqtt.client as mqtt
-from cryptography.hazmat.primitives.asymmetric import ec, padding
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.backends import default_backend
 import secrets
 
 from gate2.verify import Gate2Authenticator, build_response, _signed_message
@@ -63,22 +59,29 @@ def now_ist_str():
     return datetime.now(IST_TZ).isoformat(timespec="seconds")
 
 
-def log_bce_event(device_name, host, port, blocked, reason):
+def log_bce_event(device_name, host, port, blocked, reason, device_id=None):
     if not os.path.exists(DB_PATH):
         return
 
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    ts = now_ist_str()
-    c.execute(
-        """
-        INSERT INTO bce_events (timestamp, device_name, target_host, target_port, blocked, reason)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        (ts, device_name, host, port, int(blocked), reason),
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(DB_PATH) as conn:
+        ts = now_ist_str()
+        cursor = conn.execute(
+            """
+            INSERT INTO bce_events (timestamp, device_name, target_host, target_port, blocked, reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (ts, device_name, host, port, int(blocked), reason),
+        )
+        if blocked:
+            detail = f"Destination {host}:{port} blocked because it is not on the allowlist."
+            conn.execute(
+                """
+                INSERT INTO alerts
+                    (timestamp, device_id, device_name, severity, cause, detail, acknowledged, source, source_event_id)
+                VALUES (?, ?, ?, 'HIGH', 'BCE_VIOLATION', ?, 0, 'BCE', ?)
+                """,
+                (ts, device_id or device_name, device_name, detail, cursor.lastrowid),
+            )
 
 
 def log_network_event(device_id, event_type, broker, tls_result, topic, detail):
@@ -137,12 +140,12 @@ def bce_check(host, port, device_id=None, device_name=DEVICE_NAME):
     device_id = device_id or device_name
     if (host, port) in BCE_APPROVED:
         event_type = "MQTT_BROKER_CONNECTION" if (host, port) == (MQTT_BROKER, MQTT_PORT) else "ALLOWLISTED_DESTINATION_CONNECTION"
-        log_bce_event(device_name, host, port, blocked=False, reason="ALLOWLIST_MATCH")
+        log_bce_event(device_name, host, port, blocked=False, reason="ALLOWLIST_MATCH", device_id=device_id)
         log_network_event(device_id, event_type, f"{host}:{port}", "SUCCESS", MQTT_TOPIC, "BCE allowlist match")
         return True
     # BCE VIOLATION — log it, return False, never connect
     print(f"[BCE VIOLATION] Attempted connection to {host}:{port} — BLOCKED. No packet sent.")
-    log_bce_event(device_name, host, port, blocked=True, reason="BCE_VIOLATION")
+    log_bce_event(device_name, host, port, blocked=True, reason="BCE_VIOLATION", device_id=device_id)
     log_network_event(device_id, "UNAUTHORIZED_DESTINATION_ATTEMPT", f"{host}:{port}", "BLOCKED", MQTT_TOPIC, "Destination not on allowlist")
     return False
 
@@ -160,6 +163,8 @@ def build_cads_packet(device_private, cloud_public, device_id,
 
     now_ms     = time.time() * 1000
     ttl_expiry = now_ms + (TTL_SECONDS * 1000)
+    if attack_type == "REPLAY":
+        ttl_expiry = now_ms - (10 * 60 * 1000)
 
     # ── Step 1: C-TTL — Generate ephemeral session key ──────────────────────
     session_key = secrets.token_bytes(32)  # AES-256
@@ -252,8 +257,6 @@ def build_cads_packet(device_private, cloud_public, device_id,
         print("[ATTACK] Payload tampered — first byte flipped")
 
     elif attack_type == "REPLAY":
-        # Simulate replay attack — set TTL to 10 minutes in the past
-        packet["ttl_expiry"] = now_ms - (10 * 60 * 1000)
         print("[ATTACK] TTL set to 10 minutes ago — replay attack")
 
     elif attack_type == "BAD_SIG":
@@ -309,7 +312,8 @@ def simulate_gate2_attack(mode):
     return result
 
 # ── MQTT callbacks ────────────────────────────────────────────────────────────
-def on_connect(client, userdata, flags, rc):
+def on_connect(_client, _userdata, _flags, rc):
+    del _client, _userdata, _flags
     if rc == 0:
         print(f"[MQTT] Connected to broker at {MQTT_BROKER}:{MQTT_PORT}")
     else:

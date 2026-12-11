@@ -120,8 +120,8 @@ def log_packet(data):
             gate1_pass, reject_reason,
             verification_latency_ms, end_to_end_latency_ms,
             heart_rate, body_temp, battery_level, signal_strength,
-            attack_type
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            patient_data_present, attack_type
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """, (
         ts,
         data["device_id"],
@@ -143,6 +143,7 @@ def log_packet(data):
         data.get("body_temp"),
         data.get("battery_level"),
         data.get("signal_strength"),
+        int(data.get("patient_data_present", False)),
         data.get("attack_type", "NONE"),
     ))
     conn.commit()
@@ -254,6 +255,11 @@ def run_gate1(packet, device_public_key):
     device_id   = packet.get("device_id", "UNKNOWN")
     device_name = packet.get("device_name", "UNKNOWN")
     attack_type = packet.get("attack_type", "NONE")
+    sensor_data = packet.get("sensor_data")
+    patient_data_present = (
+        isinstance(sensor_data, dict)
+        and any(field in sensor_data and sensor_data[field] is not None for field in ("heart_rate", "body_temp"))
+    )
 
     result = {
         "device_id":          device_id,
@@ -270,6 +276,7 @@ def run_gate1(packet, device_public_key):
         "gate1_pass":         False,
         "reject_reason":      None,
         "attack_type":        attack_type,
+        "patient_data_present": patient_data_present,
         "verification_latency_ms": None,
         "end_to_end_latency_ms": None,
     }
@@ -374,15 +381,15 @@ def run_gate1(packet, device_public_key):
 
 
 def _print_result(r):
-    status = "✓ ACCEPTED" if r["gate1_pass"] else f"✗ REJECTED [{r['reject_reason']}]"
+    status = "ACCEPTED" if r["gate1_pass"] else f"REJECTED [{r['reject_reason']}]"
     checks = (
-        f"REG={'✓' if r['check_registered'] else '✗'} "
-        f"DBI={'✓' if r['check_dbi_signature'] else '✗'} "
-        f"CSM={'✓' if r['check_csm'] else '✗'} "
-        f"TTL={'✓' if r['check_ttl'] else '✗'}({r['ttl_remaining']:.1f}s) "
-        f"HASH={'✓' if r['check_hash'] else '✗'} "
-        f"POPC={'✓' if r['check_popc'] else '✗'} "
-        f"MBA={'✓' if r['check_mba'] else '✗'}"
+        f"REG={'OK' if r['check_registered'] else 'NO'} "
+        f"DBI={'OK' if r['check_dbi_signature'] else 'NO'} "
+        f"CSM={'OK' if r['check_csm'] else 'NO'} "
+        f"TTL={'OK' if r['check_ttl'] else 'NO'}({r['ttl_remaining']:.1f}s) "
+        f"HASH={'OK' if r['check_hash'] else 'NO'} "
+        f"POPC={'OK' if r['check_popc'] else 'NO'} "
+        f"MBA={'OK' if r['check_mba'] else 'NO'}"
     )
     latency_ms = r.get("verification_latency_ms")
     latency_str = f" | verify={latency_ms:.2f}ms" if latency_ms is not None else ""
@@ -390,7 +397,7 @@ def _print_result(r):
 
 
 # ── MQTT message handler ──────────────────────────────────────────────────────
-def on_message(client, userdata, msg):
+def on_message(_, userdata, msg):
     device_public_key = userdata["device_public_key"]
 
     try:
@@ -432,7 +439,8 @@ def on_message(client, userdata, msg):
         )
 
 
-def on_connect(client, userdata, flags, rc):
+def on_connect(client, _userdata, _flags, rc):
+    del _userdata, _flags
     if rc == 0:
         client.subscribe(MQTT_TOPIC)
         print(f"[GATE1] Connected to broker. Listening on '{MQTT_TOPIC}'...")

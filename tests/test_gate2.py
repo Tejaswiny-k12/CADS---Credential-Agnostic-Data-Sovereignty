@@ -1,7 +1,6 @@
 import sqlite3
 import time
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from gate2.verify import Gate2Authenticator, build_response
@@ -74,7 +73,14 @@ def test_gate2_consumes_nonce_after_bad_signature(tmp_path):
     assert replay["reason"] == "NONCE_INVALID_OR_REPLAYED"
     with sqlite3.connect(gate.db_path) as conn:
         states = conn.execute("SELECT session_state FROM gate2_auth_logs ORDER BY id").fetchall()
+        alerts = conn.execute(
+            "SELECT cause,severity,source FROM alerts ORDER BY id"
+        ).fetchall()
     assert states == [(None,), (None,)]
+    assert alerts == [
+        ("GATE2_BAD_SIGNATURE", "CRITICAL", "GATE2"),
+        ("GATE2_NONCE_INVALID_OR_REPLAYED", "CRITICAL", "GATE2"),
+    ]
 
 
 def test_gate2_rejects_stale_response_and_mba_anomaly(tmp_path):

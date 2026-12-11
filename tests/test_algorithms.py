@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import time
 
 from cryptography.hazmat.primitives import hashes
@@ -44,8 +45,8 @@ def _build_signed_packet(private_key, device_id="dev-001", ttl_offset_ms=120000)
     return packet
 
 
-def test_bce_allow_and_block(monkeypatch):
-    monkeypatch.setattr(simulator, "log_bce_event", lambda *args, **kwargs: None)
+def test_bce_allow_and_block(monkeypatch, tmp_path):
+    monkeypatch.setattr(simulator, "DB_PATH", str(tmp_path / "nonexistent.db"))
     assert simulator.bce_check("localhost", 1883) is True
     assert simulator.bce_check("evil-c2.example", 4444) is False
 
@@ -57,6 +58,41 @@ def test_csm_packet_structure_check():
 
     packet.pop("payload_hash")
     assert gate1.check_csm_structure(packet) is False
+
+
+def test_gate1_result_logging_is_ascii_safe(capsys):
+    gate1._print_result({
+        "gate1_pass": False,
+        "reject_reason": "HASH_MISMATCH",
+        "device_name": "SIM-ECG-01",
+        "check_registered": True,
+        "check_dbi_signature": True,
+        "check_csm": True,
+        "check_ttl": True,
+        "check_hash": False,
+        "check_popc": False,
+        "check_mba": False,
+        "ttl_remaining": 10.0,
+        "verification_latency_ms": 1.0,
+    })
+
+    assert "REJECTED [HASH_MISMATCH]" in capsys.readouterr().out
+
+
+def test_replay_packet_has_valid_signature_and_expired_ttl():
+    device_private = ec.generate_private_key(ec.SECP256R1())
+    cloud_private = ec.generate_private_key(ec.SECP256R1())
+    packet = simulator.build_cads_packet(
+        device_private,
+        cloud_private.public_key(),
+        "dev-001",
+        {"heart_rate": 75.0},
+        "REPLAY",
+    )
+
+    assert gate1.verify_dbi_signature(packet, device_private.public_key())
+    is_ttl_valid, _ = gate1.check_ttl_valid(packet)
+    assert not is_ttl_valid
 
 
 def test_dbi_signature_validation():
@@ -127,10 +163,50 @@ def test_run_gate1_accepts_valid_packet(monkeypatch):
     monkeypatch.setattr(
         gate1,
         "get_device",
-        lambda _device_id: ("known-device", "SIM-ECG-01", "ACTIVE", 0, 0, 0, None),
+        lambda device_id: (device_id, "SIM-ECG-01", "ACTIVE", 0, 0, 0, None),
     )
 
     result = gate1.run_gate1(packet, public_key)
     assert result["gate1_pass"] is True
     assert result["check_csm"] is True
     assert result["check_mba"] is True
+    assert result["patient_data_present"] is True
+
+
+def test_run_gate1_records_patient_data_presence_without_storing_rejected_vitals(monkeypatch, tmp_path):
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    packet = _build_signed_packet(private_key, device_id="quarantined-device")
+
+    monkeypatch.setattr(
+        gate1,
+        "get_device",
+        lambda device_id: (device_id, "SIM-ECG-01", "QUARANTINE", 0, 0, 0, None),
+    )
+
+    result = gate1.run_gate1(packet, private_key.public_key())
+
+    assert result["reject_reason"] == "DEVICE_QUARANTINED"
+    assert result["patient_data_present"] is True
+    assert result.get("heart_rate") is None
+
+    db_path = tmp_path / "packets.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE packets (
+                timestamp TEXT, device_id TEXT, device_name TEXT, ttl_expiry REAL, ttl_remaining REAL,
+                check_registered INTEGER, check_dbi_signature INTEGER, check_ttl INTEGER, check_hash INTEGER,
+                check_popc INTEGER, check_csm INTEGER, check_mba INTEGER, gate1_pass INTEGER,
+                reject_reason TEXT, verification_latency_ms REAL, end_to_end_latency_ms REAL,
+                heart_rate REAL, body_temp REAL, battery_level REAL, signal_strength REAL,
+                patient_data_present INTEGER, attack_type TEXT
+            )
+        """)
+    monkeypatch.setattr(gate1, "get_db", lambda: sqlite3.connect(db_path))
+    gate1.log_packet(result)
+
+    with sqlite3.connect(db_path) as conn:
+        patient_data_present, heart_rate = conn.execute(
+            "SELECT patient_data_present, heart_rate FROM packets"
+        ).fetchone()
+    assert patient_data_present == 1
+    assert heart_rate is None

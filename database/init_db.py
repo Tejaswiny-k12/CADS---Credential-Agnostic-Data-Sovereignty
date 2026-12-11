@@ -55,6 +55,7 @@ def init_db():
             body_temp       REAL,
             battery_level   REAL,
             signal_strength REAL,
+            patient_data_present INTEGER NOT NULL DEFAULT 0,
 
             -- Attack simulation flag
             attack_type     TEXT DEFAULT 'NONE'
@@ -73,7 +74,9 @@ def init_db():
             cause       TEXT    NOT NULL,   -- EXPIRED_TTL, DBI_INVALID etc.
             detail      TEXT,
             acknowledged INTEGER NOT NULL DEFAULT 0,
-            status      TEXT
+            status      TEXT,
+            source      TEXT,
+            source_event_id INTEGER
         )
     """)
 
@@ -195,6 +198,7 @@ def ensure_schema():
         "check_mba": "INTEGER NOT NULL DEFAULT 0",
         "verification_latency_ms": "REAL",
         "end_to_end_latency_ms": "REAL",
+        "patient_data_present": "INTEGER NOT NULL DEFAULT 0",
     }
 
     for column_name, column_type in packets_additions.items():
@@ -203,6 +207,14 @@ def ensure_schema():
 
     if not _column_exists(conn, "alerts", "status"):
         c.execute("ALTER TABLE alerts ADD COLUMN status TEXT")
+    for column_name, column_type in (("source", "TEXT"), ("source_event_id", "INTEGER")):
+        if not _column_exists(conn, "alerts", column_name):
+            c.execute(f"ALTER TABLE alerts ADD COLUMN {column_name} {column_type}")
+    c.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_source_event
+        ON alerts(source, source_event_id)
+        WHERE source_event_id IS NOT NULL
+    """)
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS bce_events (
@@ -237,6 +249,30 @@ def ensure_schema():
     for column_name, column_type in gate2_additions.items():
         if not _column_exists(conn, "gate2_auth_logs", column_name):
             c.execute(f"ALTER TABLE gate2_auth_logs ADD COLUMN {column_name} {column_type}")
+
+    c.execute("""
+        INSERT OR IGNORE INTO alerts
+            (timestamp, device_id, device_name, severity, cause, detail, acknowledged, source, source_event_id)
+        SELECT b.timestamp, b.device_name, b.device_name, 'HIGH', 'BCE_VIOLATION',
+               'Destination ' || b.target_host || ':' || b.target_port ||
+               ' blocked because it is not on the allowlist.',
+               0, 'BCE', b.id
+        FROM bce_events AS b
+        WHERE b.blocked = 1
+    """)
+    c.execute("""
+        INSERT OR IGNORE INTO alerts
+            (timestamp, device_id, device_name, severity, cause, detail, acknowledged, source, source_event_id)
+        SELECT g.timestamp, g.device_id, g.device_id,
+               CASE WHEN g.reason IN ('BAD_SIGNATURE', 'NONCE_INVALID_OR_REPLAYED', 'DEVICE_MISMATCH')
+                    THEN 'CRITICAL' ELSE 'HIGH' END,
+               'GATE2_' || COALESCE(NULLIF(g.reason, ''), 'AUTHENTICATION_FAILED'),
+               'Gate 2 authentication failed: ' ||
+               COALESCE(NULLIF(g.reason, ''), 'AUTHENTICATION_FAILED') || '.',
+               0, 'GATE2', g.id
+        FROM gate2_auth_logs AS g
+        WHERE upper(g.result) != 'PASS'
+    """)
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS gate_events (

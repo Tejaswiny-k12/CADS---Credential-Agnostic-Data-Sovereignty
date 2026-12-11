@@ -1,2 +1,4 @@
-
+*.pem
+__pycache__/
+*.pyc
 keys/*_private.pem

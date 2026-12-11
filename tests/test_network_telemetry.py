@@ -29,6 +29,20 @@ def test_bce_logs_unauthorized_destinations_as_distinct_network_events(tmp_path,
                 detail TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                cause TEXT NOT NULL,
+                detail TEXT,
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                source TEXT,
+                source_event_id INTEGER
+            )
+        """)
 
     monkeypatch.setattr(simulator, "DB_PATH", str(db_path))
     assert simulator.bce_check("localhost", 1883, "device-1", "Device One")
@@ -39,9 +53,13 @@ def test_bce_logs_unauthorized_destinations_as_distinct_network_events(tmp_path,
             "SELECT device_id,event_type,tls_result,detail FROM network_telemetry ORDER BY id"
         ).fetchall()
         bce_device_names = conn.execute("SELECT DISTINCT device_name FROM bce_events").fetchall()
+        alerts = conn.execute(
+            "SELECT device_id,device_name,severity,cause,source FROM alerts"
+        ).fetchall()
 
     assert events == [
         ("device-1", "MQTT_BROKER_CONNECTION", "SUCCESS", "BCE allowlist match"),
         ("device-1", "UNAUTHORIZED_DESTINATION_ATTEMPT", "BLOCKED", "Destination not on allowlist"),
     ]
     assert bce_device_names == [("Device One",)]
+    assert alerts == [("device-1", "Device One", "HIGH", "BCE_VIOLATION", "BCE")]
